@@ -2,3 +2,4 @@
 .env
 mosquitto/config/passwd
 mosquitto/certs/
+mosquitto/config/acl

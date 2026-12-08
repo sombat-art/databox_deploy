@@ -16,6 +16,8 @@ if [ -s "$PASSWD" ]; then
     exit 0
 fi
 
+[ -e mosquitto/config/acl ] || cp mosquitto/config/acl.example mosquitto/config/acl
+
 docker compose run --rm --no-deps --user root --entrypoint sh mosquitto -c '
     touch /mosquitto/config/passwd &&
     mosquitto_passwd -b /mosquitto/config/passwd ingest "$1" &&
