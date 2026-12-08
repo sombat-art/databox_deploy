@@ -1,5 +1,6 @@
 # Secrets and per-environment data: never commit these
 .env
 mosquitto/config/passwd
+mosquitto/config/conf.d/*.conf
 mosquitto/certs/
 mosquitto/config/acl
