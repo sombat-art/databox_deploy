@@ -1,0 +1,12 @@
+# Starts databox-deploy@<env>.service every 5 minutes.
+# Enable:  sudo systemctl enable --now databox-deploy@staging.timer
+[Unit]
+Description=Check git for new databox code (%i)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target

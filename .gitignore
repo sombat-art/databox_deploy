@@ -1,0 +1,4 @@
+# Secrets and per-environment data: never commit these
+.env
+mosquitto/config/passwd
+mosquitto/certs/

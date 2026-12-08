@@ -1,0 +1,8 @@
+# ---- Server services --------------------------------------------------------
+user ingest
+topic read /#
+
+user api
+topic readwrite /#
+
+# ---- Devices (added by scripts/add_device.sh) -------------------------------

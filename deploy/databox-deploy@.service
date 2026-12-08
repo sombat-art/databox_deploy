@@ -1,0 +1,12 @@
+# Install:  sudo cp deploy/databox-deploy@.service deploy/databox-deploy@.timer /etc/systemd/system/
+# Instance name = environment:  databox-deploy@staging  /  databox-deploy@production
+[Unit]
+Description=Deploy databox %i
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=kittisak
+ExecStart=/opt/databox/deploy.sh %i
+TimeoutStartSec=15min

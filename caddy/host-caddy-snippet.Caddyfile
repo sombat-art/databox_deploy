@@ -1,0 +1,15 @@
+# Add these two blocks to the Caddyfile of the Caddy that already runs on the server
+# (usually /etc/caddy/Caddyfile), then:  sudo caddy validate --config /etc/caddy/Caddyfile
+#                                        sudo systemctl reload caddy
+# Replace the example domains with the real ones (their DNS must point at this server).
+# Ports match GRAFANA_HOST_PORT in each environment's .env.
+
+dash.example.com {
+	encode gzip
+	reverse_proxy 127.0.0.1:3100
+}
+
+staging.dash.example.com {
+	encode gzip
+	reverse_proxy 127.0.0.1:3101
+}
