@@ -48,7 +48,6 @@ services:
       MQTT_PASSWORD: ${MQTT_INGEST_PASSWORD}
       DB_DSN: "host=db port=5432 dbname=databox user=ingest password=${INGEST_DB_PASSWORD}"
       DEVICE_TZ: Asia/Bangkok
-      CRC_VARIANT: auto
       LOG_LEVEL: INFO
 
   grafana:

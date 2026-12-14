@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
 # Create MQTT login + ACL for one device.
-# Usage:  sudo scripts/add_device.sh CME TU_EVT MYNAME01
+# Usage:  sudo scripts/add_device.sh YELLOW DATABOX36          topics /YELLOW/DATABOX36/...        (what the devices use now)
+#         sudo scripts/add_device.sh CME TU_EVT MYNAME01       topics /CME/TU_EVT/MYNAME01/...     (with a group)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ $# -ne 3 ]; then
-    echo "usage: $0 PROJECT GROUP DEVICE" >&2
+if [ $# -eq 2 ]; then
+    PROJECT=$1 DEVICE=$2
+    NAMES=("$PROJECT" "$DEVICE")
+    USERNAME="$PROJECT.$DEVICE"
+    TOPIC="/$PROJECT/$DEVICE/#"
+elif [ $# -eq 3 ]; then
+    PROJECT=$1 GROUP=$2 DEVICE=$3
+    NAMES=("$PROJECT" "$GROUP" "$DEVICE")
+    USERNAME="$PROJECT.$GROUP.$DEVICE"
+    TOPIC="/$PROJECT/$GROUP/$DEVICE/#"
+else
+    echo "usage: $0 PROJECT DEVICE      or      $0 PROJECT GROUP DEVICE" >&2
     exit 1
 fi
-PROJECT=$1 GROUP=$2 DEVICE=$3
 
-for v in "$PROJECT" "$GROUP" "$DEVICE"; do
+for v in "${NAMES[@]}"; do
     if [[ ! $v =~ ^[A-Za-z0-9_-]+$ ]]; then
         echo "invalid name '$v' (use letters, digits, _ or -)" >&2
         exit 1
@@ -21,20 +31,19 @@ if [ ${#DEVICE} -gt 10 ]; then
     exit 1
 fi
 
-USERNAME="$PROJECT.$GROUP.$DEVICE"
 PASSWORD=$(openssl rand -base64 18 | tr -d '/+=')
 ACL=mosquitto/config/acl
 
 if grep -qx "user $USERNAME" "$ACL"; then
     echo "$USERNAME already in ACL; only the password will change"
 else
-    cat >> "$ACL" <<EOF
+    cat >> "$ACL" <<EOT
 
 user $USERNAME
-topic readwrite /$PROJECT/$GROUP/$DEVICE/#
+topic readwrite $TOPIC
 topic write /ACTION
 topic read /LISTALL
-EOF
+EOT
 fi
 
 docker compose exec -T mosquitto mosquitto_passwd -b /mosquitto/config/passwd "$USERNAME" "$PASSWORD"

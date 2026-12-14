@@ -1,67 +1,66 @@
 """
 ================================================================================
- DATABOX FRAME FORMAT  -  the ONLY file you edit when the frame changes
+ DATABOX FRAME FORMAT (binary, protocol version 2)
 ================================================================================
 
-The DATA message is ONE line of ASCII text, values separated by commas:
+This is the format the devices in the field send now (the same one the old Node.js
+server reads). It is decoded by decoder.py. All numbers are little-endian.
 
-    header fields , N x record fields , CRC low byte , CRC high byte
+One DATA message = 64 header bytes + N records of 6 bytes:
 
-Example with 2 records:
-    44759,1234,5,1,2,250405123009,15.600,100.6201648,14.08422243,12.75,4.995,-10.23,0.074,23.447,1.0,0.0,76.12,2.0,0.0,36.1,243,167
+  Bytes   Field                                        Type
+  0-1     frame_counter  (meaning to confirm)          uint16
+  2-3     sn  serial number                            uint16
+  4-5     hw_status  (bit 15 = IMU present)            uint16
+  6       protocol_ver  (must be 2)                    uint8
+  7       N = number of records                        uint8
+  8-13    RTC: year-2000, month, day, hour, min, sec   uint8 x 6
+  14-18   GPS speed                                    5 ASCII chars
+  20-30   GPS longitude, NMEA dddmm.mmmm               11 ASCII chars
+  32-42   GPS latitude,  NMEA ddmm.mmmm                11 ASCII chars
+  44-47   vin  input voltage                           float32
+  48-51   vmcu MCU voltage                             float32
+  52-63   IMU x, y, z (bytes always present)           float32 x 3
+  64+6i   record i: idx (uint8), status (uint8), value (float32)
 
-After editing this file:
-    1. python -m unittest test_decoder.py      (on your PC, optional but quick)
-    2. sudo scripts/sync_schema.sh             (on the server: adds new DB columns,
-                                                rebuilds the ingest service, restarts it)
+  Bytes 19, 31 and 43 are not used. There is no CRC.
+  GPS "0" (or anything that is not a position) means no fix and is stored empty.
+  Records ALWAYS start at byte 64, whatever bit 15 of hw_status says.
+  The message length must be exactly 64 + 6 x N bytes.
 
-Each field is one line:   (name, kind)
-
-  name   column name in the database. lowercase letters, digits and _ only.
-
-  kind   how to read the text between two commas:
-           "int"    whole number. "12" and "12.0" are both fine; "12.5" is an error.
-           "float"  decimal number, e.g. "4.995", "15.600". Empty -> stored as empty.
-           "gps"    position in decimal degrees, e.g. "100.6201648" (11 ASCII chars).
-                    A value above 180 is read as NMEA ddmm.mmmm instead. Empty -> empty.
-           "rtc"    date/time as digits, no dash or colon:
-                    yymmddhhmmss (12 digits) or yyyymmddhhmmss (14 digits).
-                    Exactly ONE field may be "rtc"; it is used as the frame time.
-           "text"   any text, stored as it is.
-           "count"  how many records follow. Exactly ONE header field must be "count".
-                    It is not stored.
-           "skip"   a value that is sent but not needed. Not stored.
-
-Fields are read in the order written below.
+If the format changes: edit the numbers/columns here and the reading code in decoder.py,
+then run  python -m unittest test_decoder.py  and  scripts/sync_schema.sh
+(sync_schema.sh adds new database columns for HEADER_COLUMNS / RECORD_COLUMNS).
 """
 
-# ---- Header: at the start of every line ---------------------------------------
-HEADER = [
-    # name             kind
-    ("frame_counter",  "int"),
-    ("sn",             "int"),
-    ("hw_status",      "int"),       # 16-bit status bits, sent as a whole number
-    ("protocol_ver",   "int"),
-    ("numdata",        "count"),
-    ("rtc_time",       "rtc"),
-    ("gps_speed",      "float"),     # 6-char ASCII, e.g. "15.600"; unit per device setting
-    ("lon",            "gps"),       # 11-char ASCII
-    ("lat",            "gps"),       # 11-char ASCII
-    ("vin",            "float"),     # input voltage
-    ("vmcu",           "float"),     # MCU voltage
-    ("imu_x",          "float"),
-    ("imu_y",          "float"),
-    ("imu_z",          "float"),
+PROTOCOL_VERSION = 2
+HEADER_SIZE = 64
+RECORD_SIZE = 6
+
+# MQTT topics are /PROJECT/DEVICE/TYPE (what the devices send) or /PROJECT/GROUP/DEVICE/TYPE.
+# For the 3-level form the group column of the database gets this value.
+DEFAULT_GROUP = "-"
+
+# (column name, PostgreSQL type) of the frames table, in the order main.py writes them
+HEADER_COLUMNS = [
+    ("frame_counter", "integer"),
+    ("sn",            "integer"),
+    ("hw_status",     "integer"),
+    ("protocol_ver",  "integer"),
+    ("rtc_time",      "timestamp with time zone"),
+    ("gps_speed",     "real"),
+    ("lon",           "double precision"),
+    ("lat",           "double precision"),
+    ("vin",           "real"),
+    ("vmcu",          "real"),
+    ("imu_x",         "real"),
+    ("imu_y",         "real"),
+    ("imu_z",         "real"),
 ]
 
-# ---- Data record: repeated "count" times after the header ---------------------
-RECORD = [
-    # name       kind
-    ("idx",      "int"),      # sent as a float, e.g. "7.0"
-    ("status",   "float"),
-    ("value",    "float"),
+# (column name, PostgreSQL type) of the readings table (one row per record)
+RECORD_COLUMNS = [
+    ("idx",    "integer"),
+    ("status", "real"),
+    ("value",  "real"),
 ]
-
-# ---- CRC at the end of the line -------------------------------------------------
-# Two values: low byte, then high byte (0-255 each).
-# The CRC16-CCITT is calculated over the text before them.

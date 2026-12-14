@@ -1,135 +1,174 @@
-"""Tests for decoder.py and frame_format.py.  Run:  python -m unittest test_decoder.py
+"""Tests for decoder.py (binary DATA frame, protocol version 2, and MQTT topic parsing).
 
-build_line() builds a test message FROM frame_format.py, so most tests keep working
-after you change the format. Only DecoderKnownLineTest is tied to the current
-format; update or delete it when the format changes.
+Run:  python -m unittest test_decoder.py
+
+Frames are built here with struct from the layout in frame_format.py. The two "sample"
+tests use the values decoded from real messages of DATABOX30 and DATABOX31 (2026-11-09).
 """
+import math
+import struct
 import unittest
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from decoder import CRC_VARIANTS, FrameError, crc16_ccitt, decode_frame
-from frame_format import HEADER, RECORD
+from decoder import HEADER_COLUMNS, RECORD_COLUMNS, FrameError, decode_frame, parse_topic
 
 TZ = ZoneInfo("Asia/Bangkok")
 
-# A sample text value for each kind
-SAMPLE = {
-    "int": "5",
-    "float": "1.5",
-    "gps": "100.6201648",
-    "rtc": "250405123009",
-    "text": "AB",
-    "skip": "0",
-}
-RECORD_SAMPLE = {"int": "7.0", "float": "76.12", "gps": "14.08422243", "text": "X", "skip": "0"}
+
+def field(text, width):
+    """ASCII text padded with spaces to a fixed width."""
+    return text.encode("ascii").ljust(width, b" ")[:width]
 
 
-def with_crc(body, variant="ccitt-false"):
-    """Append the two CRC values to a line, like the device does."""
-    init, with_comma = CRC_VARIANTS[variant]
-    data = (body + "," if with_comma else body).encode("ascii")
-    crc = crc16_ccitt(data, init)
-    return f"{body},{crc & 0xFF},{crc >> 8}".encode("ascii")
+def build_frame(first=1, sn=30, hw=0, proto=2, n=None, rtc=(26, 11, 9, 16, 24, 4),
+                speed="0", lon="0", lat="0", vin=11.1, vmcu=5.0, imu=(0.0, 0.0, 0.0),
+                records=(), extra=b""):
+    """Build one frame. n defaults to len(records); pass n to make a wrong count."""
+    n = len(records) if n is None else n
+    data = struct.pack("<HHHBB6B", first, sn, hw, proto, n, *rtc)           # bytes 0-13
+    data += field(speed, 5) + b"," + field(lon, 11) + b"," + field(lat, 11) + b","   # 14-43
+    data += struct.pack("<5f", vin, vmcu, *imu)                              # 44-63
+    for idx, status, value in records:
+        data += struct.pack("<BBf", idx, status, value)                      # 64 + 6 * i
+    return data + extra
 
 
-def build_line(n_records=2, variant="ccitt-false", overrides=None):
-    overrides = overrides or {}
-    values = []
-    for name, kind in HEADER:
-        if kind == "count":
-            values.append(str(n_records))
-        else:
-            values.append(overrides.get(name, SAMPLE[kind]))
-    for _ in range(n_records):
-        values += [RECORD_SAMPLE[kind] for _, kind in RECORD]
-    return with_crc(",".join(values), variant)
-
-
-class DecoderTest(unittest.TestCase):
-    def test_crc_check_values(self):
-        self.assertEqual(crc16_ccitt(b"123456789", 0xFFFF), 0x29B1)
-        self.assertEqual(crc16_ccitt(b"123456789", 0x0000), 0x31C3)
-
-    def test_any_valid_line_decodes(self):
-        f = decode_frame(build_line(n_records=3), TZ)
-        self.assertEqual(len(f.readings), 3)
-        self.assertEqual(f.crc_variant, "ccitt-false")
-        stored = {name for name, kind in HEADER if kind not in ("count", "skip")}
-        self.assertEqual(set(f.header), stored)
-
-    def test_zero_records(self):
-        self.assertEqual(decode_frame(build_line(n_records=0), TZ).readings, [])
-
-    def test_crc_variants_detected(self):
-        for variant in CRC_VARIANTS:
-            self.assertEqual(decode_frame(build_line(variant=variant), TZ).crc_variant, variant)
-
-    def test_bad_crc(self):
-        line = bytearray(build_line())
-        line[0] = ord("9") if line[0] != ord("9") else ord("8")
-        with self.assertRaisesRegex(FrameError, "CRC"):
-            decode_frame(bytes(line), TZ)
-
-    def test_wrong_number_of_values(self):
-        body = build_line().decode().rsplit(",", 2)[0]
-        shorter = body.rsplit(",", 1)[0]                    # one value missing
-        with self.assertRaisesRegex(FrameError, "expected"):
-            decode_frame(with_crc(shorter), TZ)
-        with self.assertRaisesRegex(FrameError, "too few"):
-            decode_frame(b"1,2,3", TZ)
-
-    def test_not_text(self):
-        with self.assertRaisesRegex(FrameError, "ASCII"):
-            decode_frame(b"\xff\xfe\x00", TZ)
-
-    def test_trailing_newline_ignored(self):
-        decode_frame(build_line() + b"\r\n", TZ)
-
-
-class DecoderKnownLineTest(unittest.TestCase):
-    """Tied to the CURRENT format. Update when frame_format.py changes."""
-
-    BODY = ("44759,1234,5,1,2,250405123009,15.600,100.6201648,14.08422243,"
-            "12.75,4.995,-10.23,0.074,23.447,1.0,0.0,76.12,2.0,0.0,36.1")
-
-    def test_example_line(self):
-        f = decode_frame(with_crc(self.BODY), TZ)
+class DecodeFrameTest(unittest.TestCase):
+    def test_sample_databox31_no_records(self):
+        f = decode_frame(build_frame(first=1467, sn=30, vin=11.10, vmcu=5.00,
+                                     rtc=(26, 11, 9, 16, 24, 4)), TZ)
         h = f.header
-        self.assertEqual(h["frame_counter"], 44759)
-        self.assertEqual(h["sn"], 1234)
-        self.assertEqual(h["hw_status"], 5)
-        self.assertEqual(f.rtc_time.isoformat(), "2025-04-05T12:30:09+07:00")
-        self.assertAlmostEqual(h["gps_speed"], 15.6)
-        self.assertAlmostEqual(h["lon"], 100.6201648)
-        self.assertAlmostEqual(h["lat"], 14.08422243)
-        self.assertAlmostEqual(h["imu_x"], -10.23)
-        self.assertEqual([r["idx"] for r in f.readings], [1, 2])
-        self.assertAlmostEqual(f.readings[0]["value"], 76.12)
-        self.assertAlmostEqual(f.readings[1]["value"], 36.1)
+        self.assertEqual(len(build_frame()), 64)
+        self.assertEqual((h["frame_counter"], h["sn"], h["hw_status"], h["protocol_ver"]),
+                         (1467, 30, 0, 2))
+        self.assertEqual(f.rtc_time, datetime(2026, 11, 9, 16, 24, 4, tzinfo=TZ))
+        self.assertEqual(h["rtc_time"], f.rtc_time)
+        self.assertIsNone(h["lon"])                      # "0" means no GPS fix
+        self.assertIsNone(h["lat"])
+        self.assertAlmostEqual(h["vin"], 11.10, places=5)
+        self.assertAlmostEqual(h["vmcu"], 5.00, places=5)
+        self.assertEqual(f.readings, [])
 
-    def test_nmea_position_converted(self):
-        body = self.BODY.replace("100.6201648", "10036.795").replace("14.08422243", "1404.04633")
-        h = decode_frame(with_crc(body), TZ).header
+    def test_sample_databox30_three_records(self):
+        records = [(1, 111, 149130.75), (5, 28, 2304.0), (7, 29, 189.44)]
+        data = build_frame(first=4701, sn=30, vin=14.76, vmcu=4.98,
+                           rtc=(26, 11, 9, 16, 24, 16), records=records)
+        self.assertEqual(len(data), 82)
+        f = decode_frame(data, TZ)
+        self.assertEqual(f.header["frame_counter"], 4701)
+        self.assertAlmostEqual(f.header["vin"], 14.76, places=5)
+        self.assertEqual([r["idx"] for r in f.readings], [1, 5, 7])
+        self.assertEqual([r["status"] for r in f.readings], [111, 28, 29])
+        self.assertEqual(f.readings[0]["value"], 149130.75)
+        self.assertEqual(f.readings[1]["value"], 2304.0)
+        self.assertAlmostEqual(f.readings[2]["value"], 189.44, places=4)
+
+    def test_records_start_at_byte_64_even_without_imu_bit(self):
+        # The old Node server read them from byte 52 when bit 15 was clear (a bug).
+        for hw in (0x0000, 0x8000):
+            f = decode_frame(build_frame(hw=hw, records=[(3, 1, 12.5), (4, 2, 99.0)]), TZ)
+            self.assertEqual([(r["idx"], r["value"]) for r in f.readings], [(3, 12.5), (4, 99.0)])
+
+    def test_imu_values_are_read(self):
+        f = decode_frame(build_frame(hw=0x8000, imu=(1.5, -2.25, 0.5)), TZ)
+        self.assertEqual((f.header["imu_x"], f.header["imu_y"], f.header["imu_z"]), (1.5, -2.25, 0.5))
+
+    def test_header_and_reading_keys_match_database_columns(self):
+        f = decode_frame(build_frame(records=[(1, 1, 1.0)]), TZ)
+        self.assertEqual(set(f.header), {name for name, _ in HEADER_COLUMNS})
+        self.assertEqual(set(f.readings[0]), {name for name, _ in RECORD_COLUMNS})
+
+    # ---- length and version checks ------------------------------------------
+    def test_too_short(self):
+        with self.assertRaisesRegex(FrameError, "too short"):
+            decode_frame(build_frame()[:63], TZ)
+        with self.assertRaisesRegex(FrameError, "too short"):
+            decode_frame(b"", TZ)
+
+    def test_length_must_match_record_count(self):
+        with self.assertRaisesRegex(FrameError, "expected 76"):
+            decode_frame(build_frame(n=2, records=[(1, 1, 1.0)]), TZ)       # one record missing
+        with self.assertRaisesRegex(FrameError, "expected 64"):
+            decode_frame(build_frame(extra=b"\x00"), TZ)                    # one byte too many
+
+    def test_other_protocol_version_rejected(self):
+        with self.assertRaisesRegex(FrameError, "protocol version 3"):
+            decode_frame(build_frame(proto=3), TZ)
+
+    def test_old_text_frame_is_rejected(self):
+        text = b"44759,1234,5,1,2,250405123009,15.600,100.6201648,14.08422243,12.75,4.995,-10.23,0.074"
+        with self.assertRaises(FrameError):
+            decode_frame(text, TZ)
+
+    # ---- time ----------------------------------------------------------------
+    def test_invalid_rtc_gives_none(self):
+        for rtc in ((0, 0, 0, 0, 0, 0), (26, 13, 1, 0, 0, 0), (26, 2, 30, 0, 0, 0), (26, 1, 1, 24, 0, 0)):
+            f = decode_frame(build_frame(rtc=rtc), TZ)
+            self.assertIsNone(f.rtc_time)
+            self.assertIsNone(f.header["rtc_time"])
+
+    # ---- GPS -----------------------------------------------------------------
+    def test_speed(self):
+        self.assertAlmostEqual(decode_frame(build_frame(speed="15.60"), TZ).header["gps_speed"], 15.6)
+        self.assertEqual(decode_frame(build_frame(speed="0"), TZ).header["gps_speed"], 0.0)
+        self.assertIsNone(decode_frame(build_frame(speed="abc"), TZ).header["gps_speed"])
+
+    def test_nmea_position_converted_to_degrees(self):
+        h = decode_frame(build_frame(lon="10036.7950", lat="1404.0463"), TZ).header
         self.assertAlmostEqual(h["lon"], 100.61325, places=6)
-        self.assertAlmostEqual(h["lat"], 14.0674388, places=6)
+        self.assertAlmostEqual(h["lat"], 14.0674383, places=6)
 
-    def test_empty_gps_is_stored_empty(self):
-        body = self.BODY.replace("100.6201648", "           ")
-        self.assertIsNone(decode_frame(with_crc(body), TZ).header["lon"])
+    def test_position_padding_is_ignored(self):
+        h = decode_frame(build_frame(lon="10036.7950\x00", lat="\x001404.0463"), TZ).header
+        self.assertAlmostEqual(h["lon"], 100.61325, places=6)
+        self.assertAlmostEqual(h["lat"], 14.0674383, places=6)
 
-    def test_rtc_forms(self):
-        f = decode_frame(with_crc(self.BODY.replace("250405123009", "20250405123009")), TZ)
-        self.assertEqual(f.rtc_time.isoformat(), "2025-04-05T12:30:09+07:00")
-        f = decode_frame(with_crc(self.BODY.replace("250405123009", "000000000000")), TZ)
-        self.assertIsNone(f.rtc_time)
+    def test_bad_position_gives_none_but_frame_is_kept(self):
+        for lon, lat in (("10075.0000", "1475.0000"),      # minutes >= 60
+                         ("99999.0000", "9999.0000"),      # degrees out of range
+                         ("garbage", "-----"),
+                         ("", "")):
+            f = decode_frame(build_frame(lon=lon, lat=lat, records=[(1, 1, 2.0)]), TZ)
+            self.assertIsNone(f.header["lon"], (lon, lat))
+            self.assertIsNone(f.header["lat"], (lon, lat))
+            self.assertEqual(len(f.readings), 1)
 
-    def test_index_must_be_whole(self):
-        with self.assertRaisesRegex(FrameError, "whole number"):
-            decode_frame(with_crc(self.BODY.replace(",1.0,0.0,76.12", ",1.5,0.0,76.12")), TZ)
+    # ---- numbers -------------------------------------------------------------
+    def test_not_a_number_floats_become_none(self):
+        f = decode_frame(build_frame(vin=math.nan, imu=(math.inf, 0.0, 0.0),
+                                     records=[(1, 1, math.nan)]), TZ)
+        self.assertIsNone(f.header["vin"])
+        self.assertIsNone(f.header["imu_x"])
+        self.assertIsNone(f.readings[0]["value"])
 
-    def test_text_in_number_field(self):
-        with self.assertRaisesRegex(FrameError, "not a number"):
-            decode_frame(with_crc(self.BODY.replace("12.75", "abc")), TZ)
+    def test_many_records(self):
+        records = [(i, 1, float(i)) for i in range(1, 41)]
+        f = decode_frame(build_frame(records=records), TZ)
+        self.assertEqual(len(f.readings), 40)
+        self.assertEqual(f.readings[-1]["value"], 40.0)
+
+    def test_bytes_like_payload_accepted(self):
+        decode_frame(bytearray(build_frame()), TZ)
+        decode_frame(memoryview(build_frame()), TZ)
+
+
+class ParseTopicTest(unittest.TestCase):
+    def test_three_levels_like_the_devices_send(self):
+        t = parse_topic("/YELLOW/DATABOX36/DATA")
+        self.assertEqual((t.project, t.group, t.device, t.msg_type), ("YELLOW", "-", "DATABOX36", "DATA"))
+
+    def test_four_levels_with_group(self):
+        t = parse_topic("/CME/TU_EVT/MYNAME01/DATA")
+        self.assertEqual((t.project, t.group, t.device, t.msg_type), ("CME", "TU_EVT", "MYNAME01", "DATA"))
+
+    def test_ack_topics(self):
+        self.assertEqual(parse_topic("/YELLOW/DATABOX36/REQSTATEACK").msg_type, "REQSTATEACK")
+
+    def test_other_topics_are_not_device_topics(self):
+        for topic in ("/ACTION", "/LISTALL", "/YELLOW", "/YELLOW/DATABOX36", "/A/B/C/D/E",
+                      "YELLOW/DATABOX36/DATA", "//DATABOX36/DATA", "/YELLOW//DATA", "/YELLOW/X/", ""):
+            self.assertIsNone(parse_topic(topic), topic)
 
 
 if __name__ == "__main__":

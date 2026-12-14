@@ -3,6 +3,9 @@
 Two tasks run at the same time:
   receive_messages : reads MQTT, decodes each message, adds rows to the waiting lists
   write_to_database: every second, writes all waiting rows in ONE transaction
+
+Topics: /PROJECT/DEVICE/TYPE (what the devices send, e.g. /YELLOW/DATABOX36/DATA)
+        /PROJECT/GROUP/DEVICE/TYPE, and the broadcast topic /ACTION.
 """
 import asyncio
 import logging
@@ -13,7 +16,7 @@ from zoneinfo import ZoneInfo
 import aiomqtt
 import psycopg
 
-from decoder import HEADER_COLUMNS, RECORD_COLUMNS, FrameError, decode_frame
+from decoder import HEADER_COLUMNS, RECORD_COLUMNS, FrameError, decode_frame, parse_topic
 
 # =============================================================================
 # Settings (come from docker-compose.yml)
@@ -24,7 +27,6 @@ MQTT_USER = os.environ["MQTT_USER"]
 MQTT_PASSWORD = os.environ["MQTT_PASSWORD"]
 DB_DSN = os.environ["DB_DSN"]
 DEVICE_TZ = ZoneInfo(os.environ.get("DEVICE_TZ", "Asia/Bangkok"))
-CRC_VARIANT = os.environ.get("CRC_VARIANT", "auto")
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 
 WRITE_EVERY_SECONDS = 1
@@ -148,25 +150,21 @@ async def get_device_id(db, project, group, name):
 # Handling one MQTT message
 # =============================================================================
 async def handle_message(lookup_db, topic, payload, now):
-    text = payload.decode("utf-8", errors="replace")
-
     # Broadcast topic: no device name in it
     if topic == "/ACTION":
+        text = payload.decode("utf-8", errors="replace")
         waiting_events.append((now, None, topic, "ACTION", text))
         return
 
-    # Normal topic: /PROJECT/GROUP/DEVICE/TYPE
-    parts = topic.split("/")
-    if len(parts) != 5:
+    # Device topic: /PROJECT/DEVICE/TYPE or /PROJECT/GROUP/DEVICE/TYPE
+    parsed = parse_topic(topic)
+    if parsed is None:
         return
-    project = parts[1]
-    group = parts[2]
-    name = parts[3]
-    msg_type = parts[4]
+    project, group, name, msg_type = parsed
 
     if msg_type == "DATA":
         try:
-            frame = decode_frame(payload, DEVICE_TZ, CRC_VARIANT)
+            frame = decode_frame(payload, DEVICE_TZ)
         except FrameError as e:
             log.warning("bad frame on %s: %s", topic, e)
             waiting_bad_frames.append((now, topic, str(e), payload))
@@ -192,6 +190,7 @@ async def handle_message(lookup_db, topic, payload, now):
         waiting_last_seen[device_id] = frame.header.get("sn")
 
     elif msg_type.endswith("ACK") or msg_type == "ACTION":
+        text = payload.decode("utf-8", errors="replace")
         device_id = await get_device_id(lookup_db, project, group, name)
         waiting_events.append((now, device_id, topic, msg_type, text))
 
@@ -262,7 +261,8 @@ async def main():
                 ) as client,
             ):
                 await check_database_columns(lookup_db)
-                await client.subscribe("/+/+/+/+", qos=1)
+                await client.subscribe("/+/+/+", qos=1)       # /PROJECT/DEVICE/TYPE
+                await client.subscribe("/+/+/+/+", qos=1)     # /PROJECT/GROUP/DEVICE/TYPE
                 await client.subscribe("/ACTION", qos=1)
                 log.info("connected to database and MQTT")
 
