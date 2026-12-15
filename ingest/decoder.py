@@ -15,10 +15,12 @@ from frame_format import (  # noqa: F401  (the column lists are used by main.py 
     PROTOCOL_VERSION,
     RECORD_COLUMNS,
     RECORD_SIZE,
+    SHORT_HEADER_SIZE,
 )
 
 _HEAD = struct.Struct("<HHHBB6B")      # bytes 0-13
-_FLOATS = struct.Struct("<5f")         # bytes 44-63: vin, vmcu, imu x, y, z
+_VOLTS = struct.Struct("<2f")          # bytes 44-51: vin, vmcu
+_IMU = struct.Struct("<3f")            # bytes 52-63: imu x, y, z (full header only)
 _RECORD = struct.Struct("<BBf")        # idx, status, value
 
 
@@ -76,18 +78,27 @@ def _rtc(parts, tz):
 # =============================================================================
 def decode_frame(payload, tz):
     payload = bytes(payload)
-    if len(payload) < HEADER_SIZE:
-        raise FrameError(f"too short ({len(payload)} bytes, need at least {HEADER_SIZE})")
+    if len(payload) < SHORT_HEADER_SIZE:
+        raise FrameError(f"too short ({len(payload)} bytes, need at least {SHORT_HEADER_SIZE})")
 
     frame_counter, sn, hw_status, protocol_ver, count, *rtc = _HEAD.unpack_from(payload, 0)
     if protocol_ver != PROTOCOL_VERSION:
         raise FrameError(f"unsupported protocol version {protocol_ver}")
 
-    expected = HEADER_SIZE + count * RECORD_SIZE
-    if len(payload) != expected:
-        raise FrameError(f"{len(payload)} bytes, expected {expected} for {count} records")
+    # The length tells which header the box sent (see frame_format.py)
+    full_length = HEADER_SIZE + count * RECORD_SIZE
+    short_length = SHORT_HEADER_SIZE + count * RECORD_SIZE
+    if len(payload) == full_length:
+        records_start = HEADER_SIZE
+        imu_x, imu_y, imu_z = (_finite(v) for v in _IMU.unpack_from(payload, SHORT_HEADER_SIZE))
+    elif len(payload) == short_length:
+        records_start = SHORT_HEADER_SIZE
+        imu_x = imu_y = imu_z = None               # box has no IMU
+    else:
+        raise FrameError(f"{len(payload)} bytes, expected {full_length} "
+                         f"(or {short_length} without IMU) for {count} records")
 
-    vin, vmcu, imu_x, imu_y, imu_z = _FLOATS.unpack_from(payload, 44)
+    vin, vmcu = _VOLTS.unpack_from(payload, 44)
     rtc_time = _rtc(rtc, tz)
 
     header = {
@@ -101,14 +112,14 @@ def decode_frame(payload, tz):
         "lat": _degrees(payload[32:43], 90),
         "vin": _finite(vin),
         "vmcu": _finite(vmcu),
-        "imu_x": _finite(imu_x),
-        "imu_y": _finite(imu_y),
-        "imu_z": _finite(imu_z),
+        "imu_x": imu_x,
+        "imu_y": imu_y,
+        "imu_z": imu_z,
     }
 
     readings = []
     for i in range(count):
-        idx, status, value = _RECORD.unpack_from(payload, HEADER_SIZE + i * RECORD_SIZE)
+        idx, status, value = _RECORD.unpack_from(payload, records_start + i * RECORD_SIZE)
         readings.append({"idx": idx, "status": status, "value": _finite(value)})
 
     return Frame(header=header, readings=readings, rtc_time=rtc_time)

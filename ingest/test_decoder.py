@@ -24,13 +24,18 @@ def field(text, width):
 def build_frame(first=1, sn=30, hw=0, proto=2, n=None, rtc=(26, 11, 9, 16, 24, 4),
                 speed="0", lon="0", lat="0", vin=11.1, vmcu=5.0, imu=(0.0, 0.0, 0.0),
                 records=(), extra=b""):
-    """Build one frame. n defaults to len(records); pass n to make a wrong count."""
+    """Build one frame. n defaults to len(records); pass n to make a wrong count.
+
+    imu=None builds the short (52-byte) header that boxes without an IMU send.
+    """
     n = len(records) if n is None else n
     data = struct.pack("<HHHBB6B", first, sn, hw, proto, n, *rtc)           # bytes 0-13
     data += field(speed, 5) + b"," + field(lon, 11) + b"," + field(lat, 11) + b","   # 14-43
-    data += struct.pack("<5f", vin, vmcu, *imu)                              # 44-63
+    data += struct.pack("<2f", vin, vmcu)                                    # 44-51
+    if imu is not None:
+        data += struct.pack("<3f", *imu)                                     # 52-63
     for idx, status, value in records:
-        data += struct.pack("<BBf", idx, status, value)                      # 64 + 6 * i
+        data += struct.pack("<BBf", idx, status, value)                      # 64 (or 52) + 6 * i
     return data + extra
 
 
@@ -64,33 +69,77 @@ class DecodeFrameTest(unittest.TestCase):
         self.assertEqual(f.readings[1]["value"], 2304.0)
         self.assertAlmostEqual(f.readings[2]["value"], 189.44, places=4)
 
-    def test_records_start_at_byte_64_even_without_imu_bit(self):
-        # The old Node server read them from byte 52 when bit 15 was clear (a bug).
-        for hw in (0x0000, 0x8000):
-            f = decode_frame(build_frame(hw=hw, records=[(3, 1, 12.5), (4, 2, 99.0)]), TZ)
-            self.assertEqual([(r["idx"], r["value"]) for r in f.readings], [(3, 12.5), (4, 99.0)])
-
     def test_imu_values_are_read(self):
         f = decode_frame(build_frame(hw=0x8000, imu=(1.5, -2.25, 0.5)), TZ)
         self.assertEqual((f.header["imu_x"], f.header["imu_y"], f.header["imu_z"]), (1.5, -2.25, 0.5))
 
     def test_header_and_reading_keys_match_database_columns(self):
-        f = decode_frame(build_frame(records=[(1, 1, 1.0)]), TZ)
-        self.assertEqual(set(f.header), {name for name, _ in HEADER_COLUMNS})
-        self.assertEqual(set(f.readings[0]), {name for name, _ in RECORD_COLUMNS})
+        for imu in ((0.0, 0.0, 0.0), None):
+            f = decode_frame(build_frame(imu=imu, records=[(1, 1, 1.0)]), TZ)
+            self.assertEqual(set(f.header), {name for name, _ in HEADER_COLUMNS})
+            self.assertEqual(set(f.readings[0]), {name for name, _ in RECORD_COLUMNS})
+
+    # ---- full (64-byte) and short (52-byte, no IMU) headers ------------------
+    def test_full_header_records_start_at_byte_64_whatever_bit_15_says(self):
+        # A real DATABOX31 message had bit 15 clear and still a 64-byte header.
+        for hw in (0x0000, 0x8000):
+            data = build_frame(hw=hw, records=[(3, 1, 12.5), (4, 2, 99.0)])
+            self.assertEqual(len(data), 76)
+            f = decode_frame(data, TZ)
+            self.assertEqual([(r["idx"], r["value"]) for r in f.readings], [(3, 12.5), (4, 99.0)])
+
+    def test_short_header_without_imu_records_start_at_byte_52(self):
+        # Boxes without an IMU (e.g. DATABOX33) leave out bytes 52-63.
+        data = build_frame(hw=0x0000, imu=None, vin=13.2, vmcu=4.9,
+                           records=[(1, 111, 1234.5), (7, 29, 190.0)])
+        self.assertEqual(len(data), 64)                 # 52 + 2 x 6
+        f = decode_frame(data, TZ)
+        self.assertEqual([(r["idx"], r["status"], r["value"]) for r in f.readings],
+                         [(1, 111, 1234.5), (7, 29, 190.0)])
+        self.assertAlmostEqual(f.header["vin"], 13.2, places=5)
+        self.assertAlmostEqual(f.header["vmcu"], 4.9, places=5)
+        self.assertIsNone(f.header["imu_x"])
+        self.assertIsNone(f.header["imu_y"])
+        self.assertIsNone(f.header["imu_z"])
+
+    def test_short_header_with_no_records(self):
+        f = decode_frame(build_frame(imu=None), TZ)
+        self.assertEqual(f.readings, [])
+        self.assertIsNone(f.header["imu_x"])
+
+    def test_two_records_short_is_not_mistaken_for_zero_records_full(self):
+        # 64 bytes: with N=2 it is a short header, with N=0 a full header.
+        short = decode_frame(build_frame(imu=None, records=[(1, 1, 1.0), (2, 1, 2.0)]), TZ)
+        full = decode_frame(build_frame(imu=(1.0, 2.0, 3.0)), TZ)
+        self.assertEqual(len(short.readings), 2)
+        self.assertIsNone(short.header["imu_x"])
+        self.assertEqual(full.readings, [])
+        self.assertEqual(full.header["imu_x"], 1.0)
+
+    def test_short_header_gps_and_time_still_read(self):
+        f = decode_frame(build_frame(imu=None, speed="15.60", lon="10036.7950", lat="1404.0463",
+                                     rtc=(26, 12, 15, 9, 30, 0)), TZ)
+        self.assertAlmostEqual(f.header["gps_speed"], 15.6)
+        self.assertAlmostEqual(f.header["lon"], 100.61325, places=6)
+        self.assertAlmostEqual(f.header["lat"], 14.0674383, places=6)
+        self.assertEqual(f.rtc_time, datetime(2026, 12, 15, 9, 30, 0, tzinfo=TZ))
 
     # ---- length and version checks ------------------------------------------
     def test_too_short(self):
         with self.assertRaisesRegex(FrameError, "too short"):
-            decode_frame(build_frame()[:63], TZ)
+            decode_frame(build_frame(imu=None)[:51], TZ)
         with self.assertRaisesRegex(FrameError, "too short"):
             decode_frame(b"", TZ)
 
     def test_length_must_match_record_count(self):
-        with self.assertRaisesRegex(FrameError, "expected 76"):
+        with self.assertRaisesRegex(FrameError, r"expected 76 \(or 64 without IMU\)"):
             decode_frame(build_frame(n=2, records=[(1, 1, 1.0)]), TZ)       # one record missing
         with self.assertRaisesRegex(FrameError, "expected 64"):
             decode_frame(build_frame(extra=b"\x00"), TZ)                    # one byte too many
+        with self.assertRaisesRegex(FrameError, "expected 64"):
+            decode_frame(build_frame()[:63], TZ)                            # one byte missing
+        with self.assertRaisesRegex(FrameError, r"or 58 without IMU"):
+            decode_frame(build_frame(imu=None, n=1, records=[(1, 1, 1.0)], extra=b"\x00"), TZ)
 
     def test_other_protocol_version_rejected(self):
         with self.assertRaisesRegex(FrameError, "protocol version 3"):
@@ -144,13 +193,14 @@ class DecodeFrameTest(unittest.TestCase):
 
     def test_many_records(self):
         records = [(i, 1, float(i)) for i in range(1, 41)]
-        f = decode_frame(build_frame(records=records), TZ)
-        self.assertEqual(len(f.readings), 40)
-        self.assertEqual(f.readings[-1]["value"], 40.0)
+        for imu in ((0.0, 0.0, 0.0), None):
+            f = decode_frame(build_frame(imu=imu, records=records), TZ)
+            self.assertEqual(len(f.readings), 40)
+            self.assertEqual(f.readings[-1]["value"], 40.0)
 
     def test_bytes_like_payload_accepted(self):
         decode_frame(bytearray(build_frame()), TZ)
-        decode_frame(memoryview(build_frame()), TZ)
+        decode_frame(memoryview(build_frame(imu=None)), TZ)
 
 
 class ParseTopicTest(unittest.TestCase):

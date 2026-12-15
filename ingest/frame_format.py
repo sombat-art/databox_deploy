@@ -6,7 +6,11 @@
 This is the format the devices in the field send now (the same one the old Node.js
 server reads). It is decoded by decoder.py. All numbers are little-endian.
 
-One DATA message = 64 header bytes + N records of 6 bytes:
+One DATA message = a header + N records of 6 bytes. The header has two sizes:
+
+  Full header (64 bytes): IMU bytes 52-63 are present.  Length = 64 + 6 x N
+  Short header (52 bytes): boxes without an IMU leave out bytes 52-63.
+                           Length = 52 + 6 x N
 
   Bytes   Field                                        Type
   0-1     frame_counter  (meaning to confirm)          uint16
@@ -20,13 +24,19 @@ One DATA message = 64 header bytes + N records of 6 bytes:
   32-42   GPS latitude,  NMEA ddmm.mmmm                11 ASCII chars
   44-47   vin  input voltage                           float32
   48-51   vmcu MCU voltage                             float32
-  52-63   IMU x, y, z (bytes always present)           float32 x 3
-  64+6i   record i: idx (uint8), status (uint8), value (float32)
+  52-63   IMU x, y, z (full header only)               float32 x 3
+  H+6i    record i: idx (uint8), status (uint8), value (float32)
+          where H = 64 (full header) or 52 (short header)
 
   Bytes 19, 31 and 43 are not used. There is no CRC.
   GPS "0" (or anything that is not a position) means no fix and is stored empty.
-  Records ALWAYS start at byte 64, whatever bit 15 of hw_status says.
-  The message length must be exactly 64 + 6 x N bytes.
+
+  Which header a message has is decided by its LENGTH, not by bit 15:
+  the old Node server used bit 15, but a real DATABOX31 message (2026-11-09) had
+  bit 15 clear and still a 64-byte header. Confirmed 2026-12-15 with the firmware
+  author that boxes without an IMU send the 52-byte header (e.g. DATABOX33).
+  For a given N the two lengths differ by 12 bytes, so they can never be confused.
+  A short-header frame stores the IMU columns empty.
 
 If the format changes: edit the numbers/columns here and the reading code in decoder.py,
 then run  python -m unittest test_decoder.py  and  scripts/sync_schema.sh
@@ -34,7 +44,8 @@ then run  python -m unittest test_decoder.py  and  scripts/sync_schema.sh
 """
 
 PROTOCOL_VERSION = 2
-HEADER_SIZE = 64
+HEADER_SIZE = 64            # full header, with IMU bytes
+SHORT_HEADER_SIZE = 52      # header without IMU bytes
 RECORD_SIZE = 6
 
 # MQTT topics are /PROJECT/DEVICE/TYPE (what the devices send) or /PROJECT/GROUP/DEVICE/TYPE.
