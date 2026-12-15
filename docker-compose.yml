@@ -61,6 +61,7 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_GEOMAP_DEFAULT_BASELAYER: '{"type":"osm-standard","config":{}}'
     ports:
       # Only the server itself can reach this port. The Caddy that already runs on the
       # host (see caddy/host-caddy-snippet.Caddyfile) forwards the web address to it.
