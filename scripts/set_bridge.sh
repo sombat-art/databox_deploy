@@ -42,6 +42,7 @@ docker compose run --rm --no-deps --user root --entrypoint sh mosquitto -c '
         printf "%s\n" "try_private true"
         printf "%s\n" "notifications false"
         printf "%s\n" "topic /YELLOW/# in 1"
+        printf "%s\n" "topic /ACTION in 1"
     } > "$F" &&
     chown mosquitto:mosquitto "$F" &&
     chmod 0600 "$F"
