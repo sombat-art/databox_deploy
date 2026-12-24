@@ -49,6 +49,9 @@ services:
       DB_DSN: "host=db port=5432 dbname=databox user=ingest password=${INGEST_DB_PASSWORD}"
       DEVICE_TZ: Asia/Bangkok
       LOG_LEVEL: INFO
+      SIGNAL_EXPORT_PATH: /exports/device_signals.json
+    volumes:
+      - ./exports:/exports
 
   grafana:
     image: grafana/grafana-oss:latest

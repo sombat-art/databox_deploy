@@ -31,6 +31,33 @@ CREATE TABLE signals (
     unit  text
 );
 
+-- Per-device signal names & units reported by each box on LISTVARACK
+CREATE TABLE device_signals (
+    device_id   integer NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    idx         integer NOT NULL CHECK (idx >= 0 AND idx <= 255),
+    name        text NOT NULL,
+    unit        text,
+    active      boolean NOT NULL DEFAULT true,
+    updated_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (device_id, idx)
+);
+
+-- Dashboard-only naming/unit preferences (kept separate from telemetry tables)
+CREATE SCHEMA IF NOT EXISTS dashboard;
+
+CREATE TABLE dashboard.signal_config (
+    device_id    integer NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    idx          integer NOT NULL CHECK (idx >= 0 AND idx <= 255),
+    custom_name  text,
+    custom_unit  text,
+    name_source  text NOT NULL DEFAULT 'firmware'
+                 CHECK (name_source IN ('firmware', 'custom', 'signals')),
+    unit_source  text NOT NULL DEFAULT 'firmware'
+                 CHECK (unit_source IN ('firmware', 'custom', 'signals')),
+    updated_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (device_id, idx)
+);
+
 -- ---- Telemetry (TimescaleDB hypertables) ------------------------------------
 -- Only the fixed columns are created here. One column per field in
 -- ingest/frame_format.py is added by scripts/sync_schema.sh.
@@ -96,6 +123,9 @@ GRANT SELECT, INSERT, UPDATE ON customers, devices TO ingest;
 GRANT SELECT, INSERT ON frames, readings, events, bad_frames TO ingest;
 GRANT SELECT ON signals TO ingest;
 GRANT USAGE ON SEQUENCE customers_id_seq, devices_id_seq TO ingest;
+GRANT SELECT, INSERT, UPDATE ON device_signals TO ingest;
+GRANT USAGE ON SCHEMA dashboard TO ingest;
+GRANT SELECT ON dashboard.signal_config TO ingest;
 
 -- ---- Per-customer read-only access for Grafana ------------------------------
 -- Each customer gets a login role (e.g. cme_reader) that can only see its own
@@ -104,7 +134,7 @@ GRANT USAGE ON SEQUENCE customers_id_seq, devices_id_seq TO ingest;
 
 -- (Re)build one customer's views. Called by add_customer_reader and by
 -- scripts/sync_schema.sh after the frame format changes.
-CREATE FUNCTION refresh_customer_views(p_project text)
+CREATE OR REPLACE FUNCTION refresh_customer_views(p_project text)
 RETURNS void
 LANGUAGE plpgsql
 AS $$
@@ -121,7 +151,10 @@ BEGIN
     EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', s);
 
     -- Drop and recreate, because the column list may have changed
-    EXECUTE format('DROP VIEW IF EXISTS %I.devices, %I.frames, %I.readings, %I.events', s, s, s, s);
+    EXECUTE format(
+        'DROP VIEW IF EXISTS %I.devices, %I.frames, %I.readings, %I.events, %I.device_signals',
+        s, s, s, s, s
+    );
 
     EXECUTE format($v$
         CREATE VIEW %I.devices WITH (security_barrier) AS
@@ -140,10 +173,71 @@ BEGIN
 
     EXECUTE format($v$
         CREATE VIEW %I.readings WITH (security_barrier) AS
-        SELECT d.grp, d.name AS device, sg.name AS signal, sg.unit, r.*
+        SELECT
+            d.grp,
+            d.name AS device,
+            CASE cfg.name_source
+                WHEN 'custom'   THEN COALESCE(cfg.custom_name, 'var' || r.idx::text)
+                WHEN 'signals'  THEN COALESCE(sg.name, 'var' || r.idx::text)
+                WHEN 'firmware' THEN COALESCE(ds.name, 'var' || r.idx::text)
+                ELSE                 COALESCE(ds.name, sg.name, 'var' || r.idx::text)
+            END AS signal,
+            CASE cfg.unit_source
+                WHEN 'custom'   THEN cfg.custom_unit
+                WHEN 'signals'  THEN sg.unit
+                WHEN 'firmware' THEN ds.unit
+                ELSE                 COALESCE(ds.unit, sg.unit)
+            END AS unit,
+            r.*,
+            COALESCE(ds.active, true) AS active
         FROM public.readings r
         JOIN public.devices d ON d.id = r.device_id
-        LEFT JOIN public.signals sg ON sg.idx = r.idx
+        LEFT JOIN public.device_signals ds
+               ON ds.device_id = r.device_id AND ds.idx = r.idx
+        LEFT JOIN public.signals sg
+               ON sg.idx = r.idx
+        LEFT JOIN dashboard.signal_config cfg
+               ON cfg.device_id = r.device_id AND cfg.idx = r.idx
+        WHERE d.customer_id = %s
+    $v$, s, cid);
+
+    EXECUTE format($v$
+        CREATE VIEW %I.device_signals WITH (security_barrier) AS
+        SELECT
+            d.grp,
+            d.name AS device,
+            d.id AS device_id,
+            COALESCE(ds.idx, cfg.idx) AS idx,
+            'var' || COALESCE(ds.idx, cfg.idx)::text AS var_key,
+            ds.name AS firmware_name,
+            ds.unit AS firmware_unit,
+            sg.name AS signals_name,
+            sg.unit AS signals_unit,
+            cfg.custom_name,
+            cfg.custom_unit,
+            COALESCE(cfg.name_source, CASE WHEN ds.name IS NOT NULL THEN 'firmware' ELSE 'signals' END) AS name_source,
+            COALESCE(cfg.unit_source, CASE WHEN ds.unit IS NOT NULL THEN 'firmware' ELSE 'signals' END) AS unit_source,
+            CASE cfg.name_source
+                WHEN 'custom'   THEN COALESCE(cfg.custom_name, 'var' || COALESCE(ds.idx, cfg.idx)::text)
+                WHEN 'signals'  THEN COALESCE(sg.name, 'var' || COALESCE(ds.idx, cfg.idx)::text)
+                WHEN 'firmware' THEN COALESCE(ds.name, 'var' || COALESCE(ds.idx, cfg.idx)::text)
+                ELSE                 COALESCE(ds.name, sg.name, 'var' || COALESCE(ds.idx, cfg.idx)::text)
+            END AS signal,
+            CASE cfg.unit_source
+                WHEN 'custom'   THEN cfg.custom_unit
+                WHEN 'signals'  THEN sg.unit
+                WHEN 'firmware' THEN ds.unit
+                ELSE                 COALESCE(ds.unit, sg.unit)
+            END AS unit,
+            COALESCE(ds.active, true) AS active,
+            GREATEST(ds.updated_at, cfg.updated_at) AS updated_at
+        FROM public.device_signals ds
+        FULL OUTER JOIN dashboard.signal_config cfg
+                     ON cfg.device_id = ds.device_id AND cfg.idx = ds.idx
+        JOIN public.devices d
+          ON d.id = COALESCE(ds.device_id, cfg.device_id)
+        LEFT JOIN public.signals sg
+               ON sg.idx = COALESCE(ds.idx, cfg.idx)
         WHERE d.customer_id = %s
     $v$, s, cid);
 

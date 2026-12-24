@@ -17,6 +17,7 @@ import aiomqtt
 import psycopg
 
 from decoder import HEADER_COLUMNS, RECORD_COLUMNS, FrameError, decode_frame, parse_topic
+from listvar import export_device_signals_json, parse_listvar_ack
 
 # =============================================================================
 # Settings (come from docker-compose.yml)
@@ -28,6 +29,7 @@ MQTT_PASSWORD = os.environ["MQTT_PASSWORD"]
 DB_DSN = os.environ["DB_DSN"]
 DEVICE_TZ = ZoneInfo(os.environ.get("DEVICE_TZ", "Asia/Bangkok"))
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
+SIGNAL_EXPORT_PATH = os.environ.get("SIGNAL_EXPORT_PATH", "")
 
 WRITE_EVERY_SECONDS = 1
 MAX_CLOCK_ERROR = timedelta(hours=24)     # trust the device RTC only if this close to server time
@@ -73,6 +75,41 @@ SQL_INSERT_BAD_FRAME = """
 """
 SQL_UPDATE_LAST_SEEN = "UPDATE devices SET last_seen = now(), sn = %s WHERE id = %s"
 
+SQL_UPSERT_DEVICE_SIGNAL = """
+    INSERT INTO public.device_signals (device_id, idx, name, unit, active, updated_at)
+    VALUES (%s, %s, %s, %s, true, now())
+    ON CONFLICT (device_id, idx) DO UPDATE
+      SET name = EXCLUDED.name,
+          unit = EXCLUDED.unit,
+          active = true,
+          updated_at = now()
+"""
+SQL_DEACTIVATE_MISSING_SIGNALS = """
+    UPDATE public.device_signals
+    SET active = false, updated_at = now()
+    WHERE device_id = %s
+      AND NOT (idx = ANY(%s))
+      AND active = true
+"""
+SQL_EXPORT_DEVICE_SIGNALS = """
+    SELECT
+        c.project, d.grp, d.name, COALESCE(ds.idx, cfg.idx) AS idx,
+        ds.name, ds.unit, sg.name, sg.unit,
+        cfg.custom_name, cfg.custom_unit, cfg.name_source, cfg.unit_source,
+        COALESCE(ds.active, true) AS active,
+        GREATEST(ds.updated_at, cfg.updated_at) AS updated_at
+    FROM public.device_signals ds
+    FULL OUTER JOIN dashboard.signal_config cfg
+                 ON cfg.device_id = ds.device_id AND cfg.idx = ds.idx
+    JOIN public.devices d
+      ON d.id = COALESCE(ds.device_id, cfg.device_id)
+    JOIN public.customers c
+      ON c.id = d.customer_id
+    LEFT JOIN public.signals sg
+           ON sg.idx = COALESCE(ds.idx, cfg.idx)
+    ORDER BY c.project, d.grp, d.name, idx
+"""
+
 # =============================================================================
 # Data shared by the two tasks
 # =============================================================================
@@ -83,6 +120,7 @@ waiting_readings = []
 waiting_events = []
 waiting_bad_frames = []
 waiting_last_seen = {}   # device id -> latest S/N
+waiting_listvar = {}     # device id -> {idx: (name, unit)}
 
 
 def take_waiting_rows():
@@ -90,15 +128,16 @@ def take_waiting_rows():
 
     There is no 'await' in here, so the receive task cannot add rows halfway.
     """
-    global waiting_frames, waiting_readings, waiting_events, waiting_bad_frames, waiting_last_seen
+    global waiting_frames, waiting_readings, waiting_events, waiting_bad_frames, waiting_last_seen, waiting_listvar
 
-    rows = (waiting_frames, waiting_readings, waiting_events, waiting_bad_frames, waiting_last_seen)
+    rows = (waiting_frames, waiting_readings, waiting_events, waiting_bad_frames, waiting_last_seen, waiting_listvar)
 
     waiting_frames = []
     waiting_readings = []
     waiting_events = []
     waiting_bad_frames = []
     waiting_last_seen = {}
+    waiting_listvar = {}
 
     return rows
 
@@ -189,6 +228,18 @@ async def handle_message(lookup_db, topic, payload, now):
 
         waiting_last_seen[device_id] = frame.header.get("sn")
 
+    elif msg_type == "LISTVARACK":
+        text = payload.decode("utf-8", errors="replace")
+        device_id = await get_device_id(lookup_db, project, group, name)
+        waiting_events.append((now, device_id, topic, msg_type, text))
+        try:
+            parsed_vars, warnings = parse_listvar_ack(text)
+            for w in warnings:
+                log.warning("LISTVARACK on %s: %s", topic, w)
+            waiting_listvar[device_id] = parsed_vars
+        except ValueError as e:
+            log.warning("invalid LISTVARACK on %s: %s", topic, e)
+
     elif msg_type.endswith("ACK") or msg_type == "ACTION":
         text = payload.decode("utf-8", errors="replace")
         device_id = await get_device_id(lookup_db, project, group, name)
@@ -220,8 +271,8 @@ async def write_to_database(write_db):
     while True:
         await asyncio.sleep(WRITE_EVERY_SECONDS)
 
-        frames, readings, events, bad_frames, last_seen = take_waiting_rows()
-        if not (frames or readings or events or bad_frames or last_seen):
+        frames, readings, events, bad_frames, last_seen, listvar_updates = take_waiting_rows()
+        if not (frames or readings or events or bad_frames or last_seen or listvar_updates):
             continue
 
         try:
@@ -237,12 +288,37 @@ async def write_to_database(write_db):
                         await cur.executemany(SQL_INSERT_BAD_FRAME, bad_frames)
                     for device_id, sn in last_seen.items():
                         await cur.execute(SQL_UPDATE_LAST_SEEN, (sn, device_id))
+                    for device_id, var_map in listvar_updates.items():
+                        rows = [
+                            (device_id, idx, sig_name, sig_unit)
+                            for idx, (sig_name, sig_unit) in var_map.items()
+                        ]
+                        await cur.executemany(SQL_UPSERT_DEVICE_SIGNAL, rows)
+                        await cur.execute(
+                            SQL_DEACTIVATE_MISSING_SIGNALS,
+                            (device_id, list(var_map.keys())),
+                        )
         except psycopg.Error:
             log.error("database write failed; %d frames lost", len(frames))
             raise                      # let main() reconnect
 
-        log.debug("wrote %d frames, %d readings, %d events, %d bad frames",
-                  len(frames), len(readings), len(events), len(bad_frames))
+        if listvar_updates and SIGNAL_EXPORT_PATH:
+            try:
+                cur = await write_db.execute(SQL_EXPORT_DEVICE_SIGNALS)
+                export_rows = await cur.fetchall()
+                export_device_signals_json(export_rows, SIGNAL_EXPORT_PATH)
+                log.info(
+                    "exported device signals to %s (%d devices updated)",
+                    SIGNAL_EXPORT_PATH, len(listvar_updates),
+                )
+            except OSError as e:
+                log.error("could not write %s: %s", SIGNAL_EXPORT_PATH, e)
+            except psycopg.Error as e:
+                log.error("could not query signals for export: %s", e)
+                raise                  # let main() reconnect
+
+        log.debug("wrote %d frames, %d readings, %d events, %d bad frames, %d listvar updates",
+                  len(frames), len(readings), len(events), len(bad_frames), len(listvar_updates))
 
 
 # =============================================================================

@@ -11,7 +11,7 @@ set +a
 
 echo "== 1. Checking frame_format.py and running decoder tests"
 docker compose build ingest
-docker compose run --rm --no-deps ingest python -m unittest test_decoder.py
+docker compose run --rm --no-deps ingest python -m unittest test_decoder.py test_listvar.py
 
 echo "== 2. Adding new columns to the database"
 docker compose run --rm --no-deps \

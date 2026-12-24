@@ -4,3 +4,6 @@ mosquitto/config/passwd
 mosquitto/config/conf.d/*.conf
 mosquitto/certs/
 mosquitto/config/acl
+exports/
+__pycache__/
+*.pyc
