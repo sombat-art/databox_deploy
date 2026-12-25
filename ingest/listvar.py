@@ -1,10 +1,10 @@
-"""Parse /PROJECT/DEVICE/LISTVARACK JSON payloads and export readable device signals."""
+"""Parse /PROJECT/DEVICE/LABELACK JSON payloads and export readable device signals."""
 import json
 import os
 import re
 from pathlib import Path
 
-VAR_KEY_RE = re.compile(r"^var(\d+)$", re.IGNORECASE)
+VAR_KEY_RE = re.compile(r"^(?:var)?(\d+)$", re.IGNORECASE)
 NAME_UNIT_RE = re.compile(r"^([^\[\]]+?)\s*\[([^\[\]]*)\]$")
 MAX_NAME_UNIT_LEN = 40
 
@@ -12,12 +12,18 @@ MAX_NAME_UNIT_LEN = 40
 def parse_name_and_unit(raw_val: str) -> tuple[str, str | None]:
     """Parse 'name1[unit1]' -> ('name1', 'unit1') or 'name1' -> ('name1', None).
 
-    Raises ValueError if brackets are incomplete/malformed, name is empty,
-    or len(name) + len(unit) > 40.
+    Raises ValueError if text contains replacement/control characters, brackets
+    are incomplete/malformed, name is empty, or len(name) + len(unit) > 40.
     """
     text = raw_val.strip()
     if not text:
         raise ValueError("empty signal name")
+
+    if "\ufffd" in text:
+        raise ValueError(f"corrupted encoding in {raw_val!r}")
+
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"control character in {raw_val!r}")
 
     has_open = "[" in text
     has_close = "]" in text
@@ -47,10 +53,14 @@ def parse_name_and_unit(raw_val: str) -> tuple[str, str | None]:
     return name, unit
 
 
-def parse_listvar_ack(text: str) -> tuple[dict[int, tuple[str, str | None]], list[str]]:
-    """Parse {"var1": "Odometer[km]", ...} -> ({1: ("Odometer", "km"), ...}, warnings).
+def parse_label_ack(
+    text: str,
+) -> tuple[dict[int, tuple[str, str | None]], set[int], list[str]]:
+    """Parse {"4": "Torque", "5": "Motor Speed", ...} or {"var1": "Odo[km]"}.
 
-    Drops individual entries that fail key, bracket, or 40-char checks.
+    Returns (parsed_vars, seen_idxs, warnings).
+    seen_idxs includes every valid 0..255 key present in the JSON object so
+    corrupted entries do not overwrite good labels or get marked inactive.
     Raises ValueError if payload is not a JSON object or no valid entries remain.
     """
     try:
@@ -59,22 +69,25 @@ def parse_listvar_ack(text: str) -> tuple[dict[int, tuple[str, str | None]], lis
         raise ValueError(f"invalid JSON: {exc}") from exc
 
     if not isinstance(data, dict):
-        raise ValueError("LISTVARACK payload must be a JSON object")
+        raise ValueError("LABELACK payload must be a JSON object")
 
     parsed: dict[int, tuple[str, str | None]] = {}
+    seen_idxs: set[int] = set()
     warnings: list[str] = []
 
     for raw_key, raw_val in data.items():
         key_str = str(raw_key).strip()
         match = VAR_KEY_RE.match(key_str)
         if not match:
-            warnings.append(f"dropped key {raw_key!r}: not var<idx>")
+            warnings.append(f"dropped key {raw_key!r}: not <idx> or var<idx>")
             continue
 
         idx = int(match.group(1))
         if not (0 <= idx <= 255):
             warnings.append(f"dropped {key_str}: idx {idx} out of 0..255")
             continue
+
+        seen_idxs.add(idx)
 
         if not isinstance(raw_val, str):
             warnings.append(f"dropped {key_str}: value is not a string")
@@ -89,9 +102,9 @@ def parse_listvar_ack(text: str) -> tuple[dict[int, tuple[str, str | None]], lis
         parsed[idx] = (name, unit)
 
     if not parsed:
-        raise ValueError("no valid var<0..255> entries found")
+        raise ValueError("no valid <0..255> / var<0..255> entries found")
 
-    return parsed, warnings
+    return parsed, seen_idxs, warnings
 
 
 def resolve_display(

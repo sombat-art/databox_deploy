@@ -17,7 +17,7 @@ import aiomqtt
 import psycopg
 
 from decoder import HEADER_COLUMNS, RECORD_COLUMNS, FrameError, decode_frame, parse_topic
-from listvar import export_device_signals_json, parse_listvar_ack
+from listvar import export_device_signals_json, parse_label_ack
 
 # =============================================================================
 # Settings (come from docker-compose.yml)
@@ -228,17 +228,17 @@ async def handle_message(lookup_db, topic, payload, now):
 
         waiting_last_seen[device_id] = frame.header.get("sn")
 
-    elif msg_type == "LISTVARACK":
+    elif msg_type.upper() == "LABELACK":
         text = payload.decode("utf-8", errors="replace")
         device_id = await get_device_id(lookup_db, project, group, name)
         waiting_events.append((now, device_id, topic, msg_type, text))
         try:
-            parsed_vars, warnings = parse_listvar_ack(text)
+            parsed_vars, seen_idxs, warnings = parse_label_ack(text)
             for w in warnings:
-                log.warning("LISTVARACK on %s: %s", topic, w)
-            waiting_listvar[device_id] = parsed_vars
+                log.warning("LABELACK on %s: %s", topic, w)
+            waiting_listvar[device_id] = (parsed_vars, seen_idxs)
         except ValueError as e:
-            log.warning("invalid LISTVARACK on %s: %s", topic, e)
+            log.warning("invalid LABELACK on %s: %s", topic, e)
 
     elif msg_type.endswith("ACK") or msg_type == "ACTION":
         text = payload.decode("utf-8", errors="replace")
@@ -288,7 +288,7 @@ async def write_to_database(write_db):
                         await cur.executemany(SQL_INSERT_BAD_FRAME, bad_frames)
                     for device_id, sn in last_seen.items():
                         await cur.execute(SQL_UPDATE_LAST_SEEN, (sn, device_id))
-                    for device_id, var_map in listvar_updates.items():
+                    for device_id, (var_map, seen_idxs) in listvar_updates.items():
                         rows = [
                             (device_id, idx, sig_name, sig_unit)
                             for idx, (sig_name, sig_unit) in var_map.items()
@@ -296,7 +296,7 @@ async def write_to_database(write_db):
                         await cur.executemany(SQL_UPSERT_DEVICE_SIGNAL, rows)
                         await cur.execute(
                             SQL_DEACTIVATE_MISSING_SIGNALS,
-                            (device_id, list(var_map.keys())),
+                            (device_id, sorted(seen_idxs)),
                         )
         except psycopg.Error:
             log.error("database write failed; %d frames lost", len(frames))
